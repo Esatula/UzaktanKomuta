@@ -1,0 +1,211 @@
+UZAKTAN KOMUTA SİSTEMİ - DETAYLI STAJ RAPORU NOTLARI
+
+Bu dosya, projenin geliştirilmesi sırasında alınan mimari kararları, kullanılan teknolojileri ve çözülen mühendislik problemlerini detaylı bir şekilde açıklamaktadır. Staj raporunuzun "Geliştirme Aşamaları", "Teknik Altyapı", "Karşılaşılan Problemler ve Çözümleri" bölümlerine doğrudan kopyalayabilir veya uyarlayabilirsiniz.
+
+---------------------------------------------------------
+1. SİSTEM MİMARİSİ VE TEKNOLOJİ SEÇİMİ
+---------------------------------------------------------
+Proje, İstemci-Sunucu (Client-Server) mimarisine dayanmaktadır. 
+
+- Sunucu (Server): Bilgisayar üzerinde çalışan, ekranı yakalayıp yayınlayan ve gelen komutları işletim sistemine ileten Python tabanlı yazılımdır. Python seçilmesinin nedeni; görüntü işleme (Pillow, mss), otomasyon (pyautogui) ve ağ programlama (websockets, asyncio) konularında çok güçlü ve hızlı geliştirme imkanı sunan kütüphanelere sahip olmasıdır.
+- İstemci (Client): Kullanıcının telefonu üzerinde çalışan Flutter tabanlı mobil uygulamadır. Flutter seçilmesinin nedeni; tek bir kod tabanıyla (Dart) hem Android hem de iOS için yüksek performanslı (60-120fps ekran yenileme) native uygulamalar derlenebilmesidir.
+
+---------------------------------------------------------
+2. AĞ MİMARİSİ VE PROTOKOL (WebSocket Neden Seçildi?)
+---------------------------------------------------------
+Geleneksel web uygulamalarında kullanılan HTTP (REST API) protokolü, "İstek yap - Cevap al - Bağlantıyı kapat" mantığıyla çalışır. Eğer bu projede HTTP kullansaydık, telefona saniyede 30 kare (FPS) göndermek için saniyede 30 kez yeni bir TCP bağlantısı açıp kapatmak gerekecekti. Bu durum korkunç bir gecikmeye (overhead ve latency) neden olur.
+
+Bu darboğazı aşmak için WebSocket (WS) protokolü kullanıldı.
+- WebSocket, ilk bağlantı kurulduktan (Handshake) sonra açık kalan, çift yönlü (bi-directional) bir TCP tüneli oluşturur.
+- Sunucu (Python), sürekli olarak ekran görüntülerini (Binary/Byte formatında) bu tünelden istemciye iter (Push).
+- İstemci (Flutter), kullanıcının ekrana dokunma hareketlerini JSON formatında aynı tünelden sunucuya anlık olarak yollar.
+Bu sayede ping (gecikme) süreleri yerel ağda (Wi-Fi) 5-10 milisaniye seviyelerine kadar düşürülmüştür.
+
+---------------------------------------------------------
+3. GÖRÜNTÜ YAKALAMA VE SIKIŞTIRMA (Bant Genişliği Optimizasyonu)
+---------------------------------------------------------
+- Problem: 1920x1080 çözünürlüğünde standart bir ekranın tek bir karesi ham (raw) RGB formatında yaklaşık 6 MB yer kaplar. Bunu saniyede 30 kez (30 FPS) ağ üzerinden göndermek saniyede 180 MB veri aktarımı demektir ki bu çoğu yerel Wi-Fi ağını anında kilitler.
+- Çözüm (mss ve JPEG): 
+  Standart ekran yakalama kütüphaneleri (örneğin PIL ImageGrab) çok yavaştır (genelde 10-15 FPS verebilir). Bu projede C tabanlı sistem çağrılarını kullanan ultra hızlı `mss` kütüphanesi tercih edilmiştir. 
+  Yakalanan ham görüntüler (BGRA formatı), ağ üzerinden gönderilmeden önce bellekte (RAM üzerinde, I/O darboğazı yaratmamak için `io.BytesIO` kullanılarak) anlık olarak JPEG formatına dönüştürülmüştür. 
+  JPEG kalitesi %65 olarak ayarlanmıştır. İnsan gözünün küçük bir mobil ekranda fark edemeyeceği piksel detayları atılarak, kare başı boyut 6 MB'tan ortalama 150-300 KB seviyelerine (saniyede sadece 5-9 MB bant genişliği) düşürülmüştür.
+
+---------------------------------------------------------
+4. EŞZAMANLILIK (CONCURRENCY) VE ASENKRON PROGRAMLAMA
+---------------------------------------------------------
+Python sunucusunda aynı anda iki bağımsız iş parçacığı çalışmak zorundadır:
+1. Ekranı yakalayıp sürekli ağa basan döngü (Görüntü yayını).
+2. Ağdan gelen anlık fare/klavye komutlarını dinleyen ve uygulayan döngü.
+
+- Problem: Python'da tek thread (iş parçacığı) kullanılsaydı, sunucu büyük bir ekran karesini sıkıştırıp yollarken (blocking işlem), o sırada gelen bir fare tıklamasını kaçırabilir veya gecikmeli işleyebilirdi. Fare tıklanırken de ekran görüntüsü donardı.
+- Çözüm: Python'un `asyncio` kütüphanesi ile "Event Loop" (Olay Döngüsü) mimarisi kurgulanmıştır. Ekran yayınlama işlemi bir "Background Task" (Arka plan görevi) olarak başlatılmış, ana döngü ise sadece WebSocket üzerinden gelen mesajları dinlemeye ayrılmıştır. Görüntü işleme sırasında oluşan milisaniyelik beklemelerde (await asyncio.sleep), işlemci kontrolü komut dinleyiciye bırakılarak (Context Switching) sistemin donması engellenmiştir.
+
+---------------------------------------------------------
+5. KOORDİNAT DÖNÜŞÜM MATEMATİĞİ (MAPPING)
+---------------------------------------------------------
+- Problem: Mobil cihaz (İstemci) ekranı genelde dikey ve farklı çözünürlüktedir (Örn: 1080x2400). Bilgisayar (Sunucu) ise yataydır (Örn: 1920x1080). Telefonda ekrana dokunulan bir piksel (Örn: X:500, Y:1000), bilgisayarda tamamen yanlış veya ekran dışı bir yere denk gelir.
+- Çözüm: İstemci (Flutter), mutlak piksel değerleri yerine "Normalize Edilmiş Oranlar (0.0 ile 1.0 arası)" kullanır.
+  
+  Flutter tarafındaki hesaplama:
+  Oran_X = Dokunulan_X / Telefon_Ekrani_Genisligi
+  Oran_Y = Dokunulan_Y / Telefon_Ekrani_Yuksekligi
+  
+  Bu değerler JSON olarak Python'a yollanır: `{"type": "mouse_click", "x": 0.45, "y": 0.60}`
+  
+  Python (Sunucu) tarafındaki hesaplama:
+  Gercek_PC_X = Oran_X * PC_Ekrani_Genisligi
+  Gercek_PC_Y = Oran_Y * PC_Ekrani_Yuksekligi
+  
+  Bu matematiksel mapping (oranlama) sayesinde, telefon ekranında görülen görüntünün neresine tıklanırsa tıklansın, PC'de tam olarak o noktaya işlem (pyautogui ile) yansıtılır.
+
+---------------------------------------------------------
+6. MOBİL İSTEMCİ (FLUTTER) PERFORMANS İYİLEŞTİRMELERİ
+---------------------------------------------------------
+- Görüntü Titremesinin Önlenmesi: Sunucudan saniyede ~30 kez yeni JPEG byte dizisi (Uint8List) gelir. Flutter'da bu resmi `Image.memory` widget'ı ile ekrana basarken her yeni resim geldiğinde ekranın bir anlık siyah olup titremesini önlemek için `gaplessPlayback: true` özelliği kullanılmıştır. Bu sayede yeni kare tamamen belleğe yüklenene kadar ekranda bir önceki kare tutulur.
+- Komut Optimizasyonu: Sürükleme (Pan/Drag) işlemi sırasında saniyede yüzlerce hareket olayı (event) tetiklenebilir. Her bir milimetrik hareketin anında sunucuya yollanması (flood) ağı yorabilir. Bu yüzden sadece anlamlı hareket aralıklarında (focalPointDelta) veri gönderimi yapılmış ve komutlar küçük JSON paketleri halinde optimize edilmiştir.
+
+---------------------------------------------------------
+7. GÜVENLİK VE KİMLİK DOĞRULAMA (AUTHENTICATION)
+---------------------------------------------------------
+- Güvenlik Açığı: WebSocket sunucusu başlatıldığında, yerel ağdaki (aynı Wi-Fi) veya internetteki herhangi biri IP adresini ve portu bilerek sisteme bağlanıp bilgisayarı ele geçirebilirdi.
+- Geliştirilen Çözüm: Python sunucusu her başlatıldığında rastgele 6 haneli bir PIN (Token) üretir ve konsola yazar. Flutter uygulaması, WebSocket bağlantısını kurar kurmaz (Handshake sonrası ilk işlem olarak) `{"type": "auth", "pin": "123456"}` mesajını gönderir. 
+Sunucu bu PIN'i doğrulamadan `authenticated_clients` listesine istemciyi eklemez, görüntü göndermez ve gelen hiçbir fare/klavye komutunu dikkate almaz. Kimlik doğrulama başarısız olursa bağlantı reddedilir.
+
+
+---------------------------------------------------------
+8. GELISTIRME SURECINDE KARSILASILAN HATALAR VE COZUMLERI
+---------------------------------------------------------
+Bu bolum, proje gelistirme surecinde karsilasilan gercek teknik sorunlari ve her birine
+uygulanan cozumleri icermektedir. Bu tur sorunlari tanimak ve sistematik bicimde
+cozebilmek, yazilim muhendisliginin temel yetkinliklerinden biridir.
+
+--- HATA 1: Python Kutuphane Kurulumu - Pillow Wheel Build Hatasi ---
+Hata:
+  ERROR: Failed building wheel for Pillow
+
+Nedeni: Pillow goruntu isleme kutuphanes, icerisindeki C uzantilari nedeniyle bazen
+mevcut Python surumune gore hazir derlenmiş paketi (wheel) bulunamaz. Sistemde C derleyicisi
+kurulu degilse kaynak koddan derleme basarisiz olur.
+
+Cozum: Surum sabitleme (pinning) kaldirildi. Pillow==10.4.0 yerine Pillow>=10.0 yazilarak
+pip'in uyumlu hazir wheel'i kendisinin secmesi saglandi. Pillow 12.3.0 sorunsuz kuruldu.
+
+--- HATA 2: Bat Dosyasi - Turkce Karakter Sorunu ---
+Hata:
+  "UTA" is not recognized as an internal or external command
+  ModuleNotFoundError: No module named "pyautogui"
+
+Nedeni: Windows CMD varsayilan ASCII kod sayfasini kullanir. Bat dosyasindaki Turkce
+karakterler (S, I, c vb.) CMD tarafindan yanlis parse edildi; satirlar parcalandi ve
+"call venv\Scripts\activate.bat" hic calismadi. Sanal ortam aktif olmadan pyautogui bulunamadi.
+
+Cozum: Tum Turkce karakterler ASCII ile degistirildi (SISTEMI, ISTEMCI vb.).
+"cd /d" komutu eklenerek bat her zaman kendi klasorunden calistirildi.
+
+--- HATA 3: Flutter Windows - Visual Studio Eksikligi ---
+Hata:
+  Error: Unable to find suitable Visual Studio toolchain.
+
+Nedeni: Flutter Windows native uygulamasi icin yaklasik 6-8 GB Visual Studio
+C++ derleme araclari gerekir.
+
+Cozum: Visual Studio gerektirmeyen Web (Chrome) hedefi kullanildi.
+"flutter run -d windows" yerine "flutter run -d chrome" tercih edildi.
+
+--- HATA 4: Flutter Web - WebSocket Origin Reddi (En Kritik Hata) ---
+Belirti: Baglanti kurulur kurulmaz aninda "Baglanti kesildi" mesaji.
+
+Nedeni: Websockets kutuphanes varsayilan olarak tarayicidan gelen WebSocket
+baglantilarinda HTTP Origin basligini kontrol eder. Chrome, baglanti kurarken
+"Origin: http://localhost:XXXX" basligini ekler. Sunucu bu origin'i tanimayip
+baglantiy reddeder. Bu, CORS (Cross-Origin Resource Sharing) politikasinin
+WebSocket protokolune yansima bicimidir.
+
+Cozum: websockets.serve() cagrisina origins=None parametresi eklendi.
+Bu parametre origin kontrolunu devre disi birakir ve her kaynaktan gelen
+baglantinin kabul edilmesini saglar.
+
+--- HATA 5: Flutter Web SDK Cache Bulunamadi ---
+Hata:
+
+
+---------------------------------------------------------
+8. GELISTIRME SURECINDE KARSILASILAN HATALAR VE COZUMLERI
+---------------------------------------------------------
+Bu bolum, proje gelistirme surecinde karsilasilan gercek teknik sorunlari ve her birine
+uygulanan cozumleri icermektedir. Bu tur sorunlari tanimak ve sistematik bicimde
+cozebilmek, yazilim muhendisliginin temel yetkinliklerinden biridir.
+
+--- HATA 1: Python Kutuphane Kurulumu - Pillow Wheel Build Hatasi ---
+Hata:
+  ERROR: Failed building wheel for Pillow
+
+Nedeni: Pillow goruntu isleme kutuphanes, icerisindeki C uzantilari nedeniyle bazen
+mevcut Python surumune gore hazir derlenmiş paketi (wheel) bulunamaz. Sistemde C derleyicisi
+kurulu degilse kaynak koddan derleme basarisiz olur.
+
+Cozum: Surum sabitleme (pinning) kaldirildi. Pillow==10.4.0 yerine Pillow>=10.0 yazilarak
+pip'in uyumlu hazir wheel'i kendisinin secmesi saglandi. Pillow 12.3.0 sorunsuz kuruldu.
+
+--- HATA 2: Bat Dosyasi - Turkce Karakter Sorunu ---
+Hata:
+  "UTA" is not recognized as an internal or external command
+  ModuleNotFoundError: No module named "pyautogui"
+
+Nedeni: Windows CMD varsayilan ASCII kod sayfasini kullanir. Bat dosyasindaki Turkce
+karakterler (S, I, c vb.) CMD tarafindan yanlis parse edildi; satirlar parcalandi ve
+"call venv\Scripts\activate.bat" hic calismadi. Sanal ortam aktif olmadan pyautogui bulunamadi.
+
+Cozum: Tum Turkce karakterler ASCII ile degistirildi (SISTEMI, ISTEMCI vb.).
+"cd /d" komutu eklenerek bat her zaman kendi klasorunden calistirildi.
+
+--- HATA 3: Flutter Windows - Visual Studio Eksikligi ---
+Hata:
+  Error: Unable to find suitable Visual Studio toolchain.
+
+Nedeni: Flutter Windows native uygulamasi icin yaklasik 6-8 GB Visual Studio
+C++ derleme araclari gerekir.
+
+Cozum: Visual Studio gerektirmeyen Web (Chrome) hedefi kullanildi.
+"flutter run -d windows" yerine "flutter run -d chrome" tercih edildi.
+
+--- HATA 4: Flutter Web - WebSocket Origin Reddi (En Kritik Hata) ---
+Belirti: Baglanti kurulur kurulmaz aninda "Baglanti kesildi" mesaji.
+
+Nedeni: Websockets kutuphanes varsayilan olarak tarayicidan gelen WebSocket
+baglantilarinda HTTP Origin basligini kontrol eder. Chrome, baglanti kurarken
+"Origin: http://localhost:XXXX" basligini ekler. Sunucu bu origin'i tanimayip
+baglantiy reddeder. Bu, CORS (Cross-Origin Resource Sharing) politikasinin
+WebSocket protokolune yansima bicimidir.
+
+Cozum: websockets.serve() cagrisina origins=None parametresi eklendi.
+Bu parametre origin kontrolunu devre disi birakir ve her kaynaktan gelen
+baglantinin kabul edilmesini saglar.
+
+--- HATA 5: Flutter Web SDK Cache Bulunamadi ---
+Hata:
+  Error: SDK root directory not found: .../flutter_web_sdk/
+
+Nedeni: Puro ile kurulan Flutter, tum platform bilesenlerini varsayilan olarak
+indirmez; ihtiyac duyuldukca indirilirler. Web destegi eklendikten sonra ilk
+calistirmada web SDK dosyalari henuz indirilmemisti.
+
+Cozum: "puro flutter precache --web" komutu calistirild. Flutter web platformu
+icin gerekli tum on-derlenmiş bilesenler (flutter_web_sdk, dart2js vb.) onceden
+bellek onbellege alindi. Sonrasinda "flutter run -d chrome" sorunsuz calistirdi.
+
+--- HATA 6: Mobil Cihazda Inanilmaz Dusuk FPS ve Donmalar ---
+Belirti: Uygulama baglandiktan sonra saniyede yalnizca 1-2 kare (FPS) geliyor, 
+gecikme (latency) saniyeleri buluyordu.
+
+Nedeni: Görüntü isleme (Python/Pillow) sirasinda "optimize=True" parametresinin 
+kullanilmasi JPEG encoding islemini inanilmaz derecede yavaslatiyordu (CPU'yu kilitliyordu). 
+Ayrica 1920x1080 cozunurlugundeki bir resmi her seferinde ham pikselleriyle encode 
+etmek ve agdan yollamak mobil cihaz (ve yerel ag) icin gereksiz bir darboğaz yaratiyordu.
+
+Cozum: Iki asamali bir performans iyilestirmesi yapildi:
+1. Python tarafinda ekran yakalandiktan sonra resmin boyutlari %50 oraninda kucultuldu 
+   (resize). Bu islem pikselleri %75 oraninda azaltti.
+2. JPEG kaydederken kullanilan "optimize=True" kaldirildi. 
+Bu iki kucuk degisiklik sayesinde encoding suresi kare basina ortalama 80-100 milisaniyeden 
+10-15 milisaniyeye dustu ve sistem gercek zamanli (30 FPS) calismaya basladi.

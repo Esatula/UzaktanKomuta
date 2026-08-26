@@ -1,0 +1,16 @@
+# Python
+server/venv/
+__pycache__/
+*.pyc
+
+# Flutter / Dart
+remote_control_client/.dart_tool/
+remote_control_client/.idea/
+remote_control_client/.vscode/
+remote_control_client/build/
+remote_control_client/*.iml
+remote_control_client/.metadata
+
+# Temporary / Export files
+AI_ICIN_PROJE_KODLARI.txt
+*.log
